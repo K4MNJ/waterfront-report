@@ -171,14 +171,83 @@
   window.__hrTripsClose = closePanel;
   document.getElementById("hrTripsClose").addEventListener("click", function () { closePanel(false); });
 
+  // ---- Weak signal and stale sign-in ----
+  // Requests give up after 20 seconds instead of hanging on a weak connection.
+  var TIMEOUT_MS = 20000;
+  function withTimeout(promise) {
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () { reject(new Error("no response (weak signal?)")); }, TIMEOUT_MS);
+      promise.then(function (v) { clearTimeout(timer); resolve(v); }, function (e) { clearTimeout(timer); reject(e); });
+    });
+  }
+  function timedFetch(url, opts) {
+    var ctl = window.AbortController ? new AbortController() : null;
+    opts = opts || {};
+    if (ctl) {
+      opts.signal = ctl.signal;
+      setTimeout(function () { ctl.abort(); }, TIMEOUT_MS);
+    }
+    return fetch(url, opts).catch(function (err) {
+      throw new Error(err && err.name === "AbortError" ? "no response (weak signal?)" : "no connection");
+    });
+  }
+  function authError() {
+    var e = new Error("your Harbour Ridge sign-in has expired");
+    e.auth = true;
+    return e;
+  }
+  function looksLikeAuth(err) {
+    return !!(err && (err.auth || /\b40[13]\b|unauthori[sz]ed|forbidden/i.test(String(err.message || err))));
+  }
+  // A page left open for a long time can hold an expired sign-in. Loading a harbourridge.com page
+  // in a hidden frame lets the site renew it (when the site still remembers you), before one retry.
+  function refreshSession() {
+    return new Promise(function (resolve) {
+      var frame = document.createElement("iframe");
+      var finished = false;
+      var finish = function () {
+        if (finished) return;
+        finished = true;
+        setTimeout(function () {
+          if (frame.parentNode) frame.parentNode.removeChild(frame);
+          resolve();
+        }, 1500);
+      };
+      frame.style.display = "none";
+      frame.src = location.href.split("#")[0];
+      frame.addEventListener("load", finish);
+      setTimeout(finish, TIMEOUT_MS);
+      panel.appendChild(frame);
+    });
+  }
+  // "Sign in again" reloads the page, which takes you to the club's sign-in if you were signed out.
+  function signInButton() {
+    return ' <button type="button" data-signin style="margin-left:4px;padding:' + (NARROW ? "8px 14px" : "3px 8px") +
+      ';border-radius:' + (NARROW ? "8px" : "4px") + ";border:none;background:" + TEAL +
+      ';color:#fff;font:inherit;font-weight:600;cursor:pointer;">Sign in again</button>';
+  }
+  panel.addEventListener("click", function (e) {
+    if (!e.target.closest || !e.target.closest("[data-signin]")) return;
+    closePanel(false);
+    setTimeout(function () { location.reload(); }, 150);
+  });
+
   // The registrants API needs the site's authTokens/http helpers. They exist on event pages; on any
   // other harbourridge.com page, load an event page in a hidden iframe and borrow them from there.
+  // `fresh` throws away the borrowed helpers and loads a new frame (used when a request failed).
   var apiPromise = null;
-  function getApi(cid) {
-    if (window.authTokens && window.http) return Promise.resolve(window);
+  var apiFrame = null;
+  function getApi(cid, fresh) {
+    if (fresh) {
+      if (apiFrame && apiFrame.parentNode) apiFrame.parentNode.removeChild(apiFrame);
+      apiFrame = null;
+      apiPromise = null;
+    } else if (window.authTokens && window.http) {
+      return Promise.resolve(window);
+    }
     if (apiPromise) return apiPromise;
     apiPromise = new Promise(function (resolve, reject) {
-      var frame = document.createElement("iframe");
+      var frame = apiFrame = document.createElement("iframe");
       frame.style.display = "none";
       frame.src = "/club/scripts/calendar/View_Club_CalendarItem.asp?CID=" + encodeURIComponent(cid) + "&NS=MYLOCKER";
       frame.addEventListener("load", function () {
@@ -200,12 +269,26 @@
     return apiPromise;
   }
 
-  function loadRegistrants(cid) {
-    return getApi(cid).then(function (w) {
+  function loadRegistrantsOnce(cid, fresh) {
+    return withTimeout(getApi(cid, fresh).then(function (w) {
       return w.authTokens.getMemberAuthTokenAsync().then(function (token) {
         return w.http.getAsync("/api/v1/EventRegistration/" + cid + "/registrants?includeWaitlist=true", token);
       });
+    }));
+  }
+  // If the first try fails (often a stale sign-in token), retry once with freshly loaded helpers.
+  // With no signal at all there's no point retrying.
+  function loadRegistrants(cid) {
+    return loadRegistrantsOnce(cid, false).catch(function (err) {
+      if (isNetworkError(err)) throw err;
+      return loadRegistrantsOnce(cid, true).catch(function (err2) {
+        throw navigator.onLine === false ? new Error("no connection") : err2;
+      });
     });
+  }
+  function isNetworkError(err) {
+    return navigator.onLine === false || err instanceof TypeError ||
+      /failed to fetch|network|no connection|weak signal|load failed/i.test(String(err && err.message || err));
   }
 
   // Registrant rows carry no phone numbers, but each member's userId is their directory profile's UID.
@@ -215,7 +298,7 @@
   function lookupPhone(userId) {
     if (phoneCache[userId]) return phoneCache[userId];
     phoneCache[userId] = phoneQueue = phoneQueue.then(function () {
-      return fetch("/club/scripts/member/member_profile.asp?NS=MYLOCKER&UID=" + encodeURIComponent(userId), { credentials: "include" })
+      return timedFetch("/club/scripts/member/member_profile.asp?NS=MYLOCKER&UID=" + encodeURIComponent(userId), { credentials: "include" })
         .then(function (res) {
           if (!res.ok) throw new Error("HTTP " + res.status);
           return res.text();
@@ -334,9 +417,14 @@
       return;
     }
     loadRegistrants(cid)
-      .then(function (resp) { renderMembers(cell, resp || {}); })
+      .then(function (resp) {
+        renderMembers(cell, resp || {});
+      })
       .catch(function (err) {
-        cell.innerHTML = '<div style="' + note + 'color:#b3261e;">Failed to load members: ' + esc(err && err.message ? err.message : err) + "</div>";
+        var auth = looksLikeAuth(err);
+        var why = auth ? "Your Harbour Ridge sign-in has expired." : isNetworkError(err) ? "No connection." :
+          "Couldn't load members: " + esc(err && err.message ? err.message : err) + ".";
+        cell.innerHTML = '<div style="' + note + 'color:#b3261e;">' + why + (auth ? signInButton() : "") + "</div>";
         detail.setAttribute("data-failed", "1");
         btn.textContent = labels.retry;
       });
@@ -437,44 +525,62 @@
       "&diningOverride=false&eventOverride=false&clubId=" + CLUB_ID +
       "&registrationGroupIds=&registrationGroupCatIds=&categoryIds=";
 
-    fetch(url, { credentials: "include" })
-      .then(function (res) {
-        if (!res.ok) throw new Error("API returned HTTP " + res.status);
+    function getCalendar() {
+      return timedFetch(url, { credentials: "include" }).then(function (res) {
+        if (res.status === 401 || res.status === 403) throw authError();
+        if (!res.ok) throw new Error("the calendar returned HTTP " + res.status);
+        // Signed out, the site may answer with its sign-in page instead of data.
+        if (!/json/i.test(res.headers.get("content-type") || "")) throw authError();
         return res.json();
+      });
+    }
+
+    function show(trips) {
+      if (key === "thisWeek" || key === "thisMonth") {
+        var todayStart = new Date();
+        todayStart.setHours(0, 0, 0, 0);
+        trips = trips.filter(function (i) {
+          var d = new Date(i.time);
+          d.setHours(0, 0, 0, 0);
+          return d >= todayStart;
+        });
+      }
+      if (trips.length === 0) {
+        statusEl.textContent = "No waterfront trips found for " + r.label + " (" + span + ").";
+        return;
+      }
+      trips.forEach(function (item) {
+        var start = new Date(item.time);
+        if (NARROW) addCard(cards, item, start);
+        else addTableRow(body, item, start);
+      });
+      if (!NARROW) table.style.display = "";
+      statusEl.textContent = NARROW
+        ? trips.length + " trip" + (trips.length === 1 ? "" : "s") + " · " + span
+        : "Loaded " + trips.length + " trip(s) for " + r.label + " (" + span + ").";
+    }
+
+    getCalendar()
+      .catch(function (err) {
+        // Expired sign-in: let the site renew it, then try once more.
+        if (!err.auth || key !== rangeKey) throw err;
+        statusEl.textContent = "Renewing your sign-in…";
+        return refreshSession().then(getCalendar);
       })
       .then(function (data) {
         if (key !== rangeKey) return;
-        var items = data.calendarItems || [];
-        var trips = items
+        var trips = (data.calendarItems || [])
           .filter(function (i) { return i.categGroupCode === WATERFRONT_GROUP_CODE; })
           .sort(function (a, b) { return new Date(a.time) - new Date(b.time); });
-        if (key === "thisWeek" || key === "thisMonth") {
-          var todayStart = new Date();
-          todayStart.setHours(0, 0, 0, 0);
-          trips = trips.filter(function (i) {
-            var d = new Date(i.time);
-            d.setHours(0, 0, 0, 0);
-            return d >= todayStart;
-          });
-        }
-        if (trips.length === 0) {
-          statusEl.textContent = "No waterfront trips found for " + r.label + " (" + span + ").";
-          return;
-        }
-        trips.forEach(function (item) {
-          var start = new Date(item.time);
-          if (NARROW) addCard(cards, item, start);
-          else addTableRow(body, item, start);
-        });
-        if (!NARROW) table.style.display = "";
-        statusEl.textContent = NARROW
-          ? trips.length + " trip" + (trips.length === 1 ? "" : "s") + " · " + span
-          : "Loaded " + trips.length + " trip(s) for " + r.label + " (" + span + ").";
+        show(trips);
       })
       .catch(function (err) {
         if (key !== rangeKey) return;
+        var auth = looksLikeAuth(err);
+        var why = auth ? "Your Harbour Ridge sign-in has expired." : isNetworkError(err) ? "No connection." :
+          "Couldn't reach Harbour Ridge (" + esc(err.message) + ").";
         statusEl.style.color = "#b3261e";
-        statusEl.textContent = "Failed to load: " + err.message;
+        statusEl.innerHTML = why + (auth ? signInButton() : NARROW ? " Tap ↻ to try again." : "");
       });
   }
 
